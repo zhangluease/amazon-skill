@@ -65,6 +65,8 @@ python3 "SKILL/scripts/listing_quality.py" review-template --profile "RUN/01_pro
 
 对照原资料和最终内容填写复核依据：品名、语言、事实、实际用词、字段布局、适配清单与画面，以及七个前台位置的数量／关系一致性、性能／更换／品质声明的依据、模板占位符和教学文字清理。确有未解决问题时保持 pending／fail，不机械填 pass；独立复审者按需要使用。后端通过要求退出码 0、ok=true、errors=[]。
 
+日语审稿时，先单独通读日文成稿，看标题、小标题、五点、商品描述及图上文字能否直接读懂，再对照本品资料确认润色保留了事实。复核记录引用实际句段，说明具体改动或判定依据。文案有改动时同步更新实际词位和相关检查。
+
 ```sh
 python3 "SKILL/scripts/listing_quality.py" check --profile "RUN/01_product_profile.json" --listing "RUN/listing.json" --qa "RUN/06_qa.json" --review "RUN/08_semantic_review.json" --backend "RUN/08_backend_validation.json" --output "RUN/08_validation.json"
 python3 "SKILL/scripts/render_listing.py" --run-dir "RUN"
