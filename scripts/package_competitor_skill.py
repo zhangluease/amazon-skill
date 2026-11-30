@@ -18,6 +18,7 @@ FILES = (
     'scripts/amazon_browser.cjs', 'scripts/amazon_collection.py',
     'scripts/amazon_config.py', 'scripts/keepa_probe.py',
     'scripts/feishu_plan.py', 'scripts/feishu_schedule.py', 'scripts/feishu_cli.py',
+    'scripts/feishu_competitor_rules.py',
     'scripts/competitor_coordination.py', 'scripts/feishu_sync.py',
 )
 

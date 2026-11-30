@@ -19,6 +19,7 @@ from competitor_core import ApiError, parse_asin, window, write_json, package_qu
 from competitor_coordination import WorkQueue, ProviderGate, FileMutex, MAX_ACTIVE_ASINS, PROVIDER_PAUSES
 from competitor_report import save_quantity_review
 from feishu_cli import FeishuClient, apply_one, build_patch
+from feishu_competitor_rules import PRICE_COLUMNS, PRICE_FLAG, compare_group_prices, originality_references
 from feishu_plan import create_plan, cell_text
 from feishu_schedule import FREQUENCY_COLUMN, beijing_today, build_schedule, view_schedule_key, week_start
 
@@ -77,6 +78,7 @@ def plan(client, queue, url, output, *, asins=None, as_of=None, group=None, grou
         raise ApiError('FEISHU_SCHEDULE_COLUMNS_REQUIRED')
     planning_columns = {'分组', 'ASIN', '标题', '链接', FREQUENCY_COLUMN}
     records = client.records(target, [field for field in schema if field['name'] in planning_columns] if preview else schema)
+    source_records = records
     if group is not None or group_prefix is not None:
         if not any(field['name'] == '分组' for field in schema):
             raise ApiError('FEISHU_GROUP_COLUMN_MISSING')
@@ -113,6 +115,8 @@ def plan(client, queue, url, output, *, asins=None, as_of=None, group=None, grou
     write_json(output / 'fields.json', schema)
     write_json(output / 'records.json', records)
     write_json(output / 'plan.json', planned)
+    write_json(output / 'originality-references.json', originality_references(source_records))
+    target = dict(target, compare_group_prices=not bool(asins))
     job_id = queue.create(target, window(as_of), output, records, planned,
                           join_active_window=as_of is None, schedule=schedule)
     canonical_output = queue.job(job_id)['output']
@@ -181,12 +185,12 @@ def preflight(client, job, schema, claim):
         operation = checkpoint.get('operations', {}).get(record_id)
         # A previous process may have died after the server wrote but before acknowledgement.
         if operation and all(actual.get(name) == value for name, value in operation['fields'].items()):
-            watched = set(expected) - set(operation['fields'])
+            watched = set(expected) - set(operation['fields']) - {PRICE_FLAG}
             system_fields = {field['name'] for field in schema if field.get('type') == 'updated_at'}
             if any(actual.get(name) != expected.get(name) for name in watched - system_fields):
                 raise ApiError('FEISHU_RECORD_CHANGED_SINCE_READ')
             bases[record_id] = actual
-        elif actual != expected:
+        elif any(actual.get(name) != expected.get(name) for name in (set(actual) | set(expected)) - {PRICE_FLAG}):
             raise ApiError('FEISHU_RECORD_CHANGED_SINCE_READ')
     claim.checkpoint(checkpoint)
     return bases
@@ -214,7 +218,12 @@ def review_package_image(product, attempt, job, emit, wait_seconds):
         return False
 
 
-def process_claim(queue, job, schema, claim, client, collector, emit, quantity_review_seconds):
+def table_mutex(queue, target):
+    key = 'feishu:' + target['base_token'] + ':' + target['table_id']
+    return FileMutex(queue.root, key, timeout=RESOURCE_WAIT_SECONDS)
+
+
+def process_claim(queue, job, schema, claim, client, collector, emit, quantity_review_seconds, references):
     asin = claim.row['asin']
     bases = preflight(client, job, schema, claim)
     cached = queue.snapshot(job['id'], asin)
@@ -265,19 +274,18 @@ def process_claim(queue, job, schema, claim, client, collector, emit, quantity_r
         raise ApiError('PRODUCT_IDENTITY_NOT_CONFIRMED')
 
     # This lock covers read/guard/update/readback, not just the HTTP write call.
-    key = 'feishu:' + job['target']['base_token'] + ':' + job['target']['table_id']
-    with FileMutex(queue.root, key, timeout=RESOURCE_WAIT_SECONDS) as table_lock:
+    with table_mutex(queue, job['target']) as table_lock:
         client.inherited_lock_fds = (claim.lock.fd, claim.slot.fd, table_lock.fd)
         try:
             for original in claim.row['records']:
                 claim.assert_owned()
                 record_id = original['record_id']
                 before = bases.get(record_id, original)
-                patch = build_patch(product, before, schema, price_baseline=original)
+                patch = build_patch(product, before, schema, original_references=references)
                 claim.row['checkpoint'].setdefault('operations', {})[record_id] = {'fields': patch['fields']}
                 claim.checkpoint(claim.row['checkpoint'])
                 receipt = apply_one(client, job['target'], schema, before, product,
-                                    price_baseline=original, ownership_check=claim.assert_owned)
+                                    original_references=references, ownership_check=claim.assert_owned)
                 bases[record_id] = receipt['after']
                 claim.checkpoint(claim.row['checkpoint'])
                 emit({'event': 'record_verified', 'job_id': job['id'], 'asin': asin,
@@ -291,6 +299,49 @@ def process_claim(queue, job, schema, claim, client, collector, emit, quantity_r
     return 'written'
 
 
+def finalize_group_prices(queue, job, schema, client_factory):
+    output = Path(job['output'])
+    path = output / 'group-price-comparison.json'
+    fields = [field for field in schema if field['name'] in PRICE_COLUMNS]
+    if {field['name'] for field in fields} != PRICE_COLUMNS:
+        return {'status': 'not_configured'}
+    flag = next(field for field in fields if field['name'] == PRICE_FLAG)
+    if flag['type'] != 'select' or not {'是', '否'} <= {option['name'] for option in flag.get('options', [])}:
+        return {'status': 'not_configured'}
+    groups = {cell_text(row.get('分组')) for row in json.loads((output / 'records.json').read_text(encoding='utf-8'))}
+    groups.discard('')
+    if not groups:
+        return {'status': 'not_applicable'}
+    with table_mutex(queue, job['target']) as lock:
+        if path.is_file():
+            return json.loads(path.read_text(encoding='utf-8'))['summary']
+        client = client_factory(output / 'group-price')
+        client.inherited_lock_fds = (lock.fd,)
+        rows = client.records(job['target'], fields)
+        decisions = compare_group_prices(rows, groups)
+        by_id = {row['record_id']: row for row in rows}
+        values = {record_id: decision['value'] for decision in decisions if 'value' in decision
+                  for record_id in decision['target_record_ids']}
+        changed = [record_id for record_id, value in values.items() if by_id[record_id].get(PRICE_FLAG) != value]
+        for offset in range(0, len(changed), 200):
+            ids = changed[offset:offset + 200]
+            client.update(job['target'], {record_id: {flag['id']: values[record_id]} for record_id in ids})
+            for delay in (0, 1, 2):
+                if delay:
+                    time.sleep(delay)
+                verified = {row['record_id']: row.get(PRICE_FLAG) for row in client.records(job['target'], [flag], ids)}
+                if all(verified.get(record_id) == values[record_id] for record_id in ids):
+                    break
+            else:
+                raise ApiError('FEISHU_GROUP_PRICE_READBACK_MISMATCH')
+        summary = {'status': 'complete', 'computed_groups': sum('value' in item for item in decisions),
+                   'skipped_groups': sum('reason' in item for item in decisions), 'verified_records': len(values),
+                   'updated_records': len(changed), 'over_10_percent_records': sum(value == ['是'] for value in values.values()),
+                   'report': str(path)}
+        write_json(path, {'summary': summary, 'groups': decisions})
+        return summary
+
+
 def work(queue, job_id, *, client_factory=FeishuClient, collector=None, max_items=None,
          concurrency=MAX_ACTIVE_ASINS, quantity_review_seconds=0, unattended=False, emit=lambda _: None):
     if type(concurrency) is not int or not 1 <= concurrency <= MAX_ACTIVE_ASINS:
@@ -300,6 +351,8 @@ def work(queue, job_id, *, client_factory=FeishuClient, collector=None, max_item
     collector = collector or partial(collect_one, unattended=unattended)
     job = queue.job(job_id)
     schema = json.loads((Path(job['output']) / 'fields.json').read_text())
+    references_path = Path(job['output']) / 'originality-references.json'
+    references = json.loads(references_path.read_text(encoding='utf-8')) if references_path.is_file() else {}
     initial = queue.status(job_id)
     pending = any(row['status'] in ('pending', 'running', 'blocked') for row in initial['items'])
     if pending:
@@ -317,7 +370,7 @@ def work(queue, job_id, *, client_factory=FeishuClient, collector=None, max_item
     def run_claim(claim):
         try:
             client = client_factory(Path(job['output']) / 'writeback' / uuid.uuid4().hex)
-            return process_claim(queue, job, schema, claim, client, collector, publish, quantity_review_seconds)
+            return process_claim(queue, job, schema, claim, client, collector, publish, quantity_review_seconds, references)
         except ApiError as error:
             if error.code == 'CLAIM_LOST':
                 raise
@@ -378,6 +431,11 @@ def work(queue, job_id, *, client_factory=FeishuClient, collector=None, max_item
                       'complete_with_gaps' if any(x != 'done' for x in statuses) else 'complete'))
     result = {'status': result_status, 'job_id': job_id, 'processed': processed,
               'concurrency': concurrency, 'batches': batch, 'queue': state}
+    if result_status in ('complete', 'complete_with_gaps') and job['target'].get('compare_group_prices'):
+        try:
+            result['group_price'] = finalize_group_prices(queue, job, schema, client_factory)
+        except ApiError as error:
+            result.update(status='complete_with_gaps', group_price={'status': 'failed', 'category': error.code})
     write_json(Path(job['output']) / ('worker-' + uuid.uuid4().hex + '.json'), result)
     return result
 
@@ -410,8 +468,9 @@ def summarize_job(queue, result):
             'item_errors': dict(Counter(row['error'] for row in state['items'] if row['error'])),
             'verified_records': len(receipts), 'updated_and_verified_records': len(updated),
             'media_changed_records': sum(row.get('图片变化') == ['是'] for row in fields),
-            'price_changed_records': sum(row.get('价格波动（超10%）') == ['是'] for row in fields),
+            'price_changed_records': result.get('group_price', {}).get('over_10_percent_records', 0),
             'unknown_fields_by_record': dict(missing), 'source_error_asin_counts': dict(source_errors),
+            **({'group_price': result['group_price']} if 'group_price' in result else {}),
             **({'provider': state['provider']} if state['provider']['state'] != 'ready' else {})}
 
 

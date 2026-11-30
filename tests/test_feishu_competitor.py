@@ -14,7 +14,8 @@ sys.path.insert(0, str(SCRIPTS))
 try:
     from feishu_plan import create_plan
     from feishu_cli import build_patch, apply_one, cli_environment, REQUIRED_SCOPES
-    from competitor_core import ApiError, CHANGE_SCHEMA, declared_package_quantity
+    from feishu_competitor_rules import PRICE_FLAG, compare_group_prices, originality_references
+    from competitor_core import ApiError, CHANGE_SCHEMA, declared_package_quantity, title_original_claim
     from competitor_changes import normalize_changes
     from competitor_core import window
 finally:
@@ -25,6 +26,8 @@ ASIN = 'B07RPLXMXD'
 SCHEMA = [
     {'id': 'fldTitle', 'name': '标题', 'type': 'text'},
     {'id': 'fldBrand', 'name': '品牌', 'type': 'text'},
+    {'id': 'fldOriginal', 'name': '是否原装', 'type': 'select', 'options': [{'name': '是'}, {'name': '否'}]},
+    {'id': 'fldSales', 'name': '子体销量', 'type': 'text'},
     {'id': 'fldMedia', 'name': '图片变化', 'type': 'select', 'options': [{'name': '是'}, {'name': '否'}]},
     {'id': 'fldStock', 'name': '库存状态（是/否）断货', 'type': 'select', 'options': [{'name': '是'}, {'name': '否'}]},
     {'id': 'fldPrice', 'name': '当前售价', 'type': 'text'},
@@ -123,14 +126,46 @@ class FeishuTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ApiError, 'FEISHU_SOURCE_REQUIRES_LOGIN'):
                 build_patch(data, {'ASIN': ASIN, '当前售价': '￥2,204'}, SCHEMA)
 
-    def test_price_change_has_strict_ten_percent_boundary_and_needs_a_baseline(self):
-        data = product()
-        data['price'] = 110
-        before = {'ASIN': ASIN, '当前售价': '￥100'}
-        self.assertEqual(build_patch(data, before, SCHEMA)['fields']['价格波动（超10%）'], ['否'])
-        data['price'] = 111
-        self.assertEqual(build_patch(data, before, SCHEMA)['fields']['价格波动（超10%）'], ['是'])
-        self.assertNotIn('价格波动（超10%）', build_patch(data, {'ASIN': ASIN}, SCHEMA)['fields'])
+    def test_originality_uses_title_then_existing_marking_and_same_group_brand(self):
+        before = {'ASIN': ASIN, '分组': 'G', '是否原装': []}
+        data = dict(product(), brand='LEVOIT', title='交換用フィルター')
+        reference = {'分组': 'G', '品牌': 'Levoit', '是否原装': ['是']}
+        refs = originality_references([reference])
+        self.assertEqual(build_patch(data, before, SCHEMA, original_references=refs)['fields']['是否原装'], ['是'])
+        self.assertEqual(build_patch(data, dict(before, 是否原装=['否']), SCHEMA,
+                                     original_references=refs)['fields']['是否原装'], ['否'])
+        self.assertEqual(build_patch(dict(data, title_original_claim=False), before, SCHEMA,
+                                     original_references=refs)['fields']['是否原装'], ['否'])
+        self.assertEqual(build_patch(dict(data, brand='ＢＢＴ＼ＢＡＭＢＯＯＳＴ'), before, SCHEMA)['fields']['是否原装'], ['否'])
+        conflicted = originality_references([reference, dict(reference, 是否原装=['否'])])
+        self.assertNotIn('是否原装', build_patch(data, before, SCHEMA, original_references=conflicted)['fields'])
+        self.assertFalse(title_original_claim('純正品同等 フィルター'))
+        self.assertTrue(title_original_claim('パナソニック 純正品 フィルター'))
+
+    def test_group_price_compares_competitors_at_strict_ten_percent_boundary(self):
+        def row(number, brand, sales, price, original='否', group='G'):
+            return {'record_id': f'rec{number}', 'ASIN': f'B000000{number:03}', '分组': group, '品牌': brand,
+                    '是否原装': [original], '子体销量': sales, '当前售价': price}
+
+        first, second = row(1, 'Other1', '200+', '￥1,100'), row(2, 'Other2', '100+', 'JPY 1,000')
+        rows = [first, second, row(3, 'OEM', '1,000+', '1円', '是'), row(4, 'ＢＢＴ＼ＢＡＭＢＯＯＳＴ', '2,000+', '¥1'),
+                row(5, 'HOUQUA', 'N/A', ''), row(6, 'Bamboost', 'N/A', '', group='Other')]
+        decision, = compare_group_prices(rows, {'G'})
+        self.assertEqual(decision['value'], ['否'])
+        self.assertEqual(decision['target_record_ids'], ['rec4', 'rec5'])
+        self.assertEqual([item['asin'] for item in decision['competitors']], [first['ASIN'], second['ASIN']])
+        same_asin = dict(first, record_id='recDuplicate')
+        self.assertEqual(compare_group_prices([first, same_asin, rows[3]], {'G'})[0]['reason'],
+                         'insufficient_competitors')
+        first['当前售价'] = '￥899'
+        self.assertEqual(compare_group_prices(rows, {'G'})[0]['value'], ['是'])
+        third = row(7, 'Other3', '１００＋', '￥900')
+        self.assertEqual(compare_group_prices(rows + [third], {'G'})[0]['reason'], 'tied_top_sales')
+        third['子体销量'] = 'N/A'
+        self.assertEqual(compare_group_prices(rows + [third], {'G'})[0]['reason'], 'unknown_or_conflicting_child_sales')
+        second['当前售价'] = '￥0'
+        self.assertEqual(compare_group_prices(rows, {'G'})[0]['reason'], 'invalid_or_conflicting_current_price')
+        self.assertNotIn(PRICE_FLAG, build_patch(product(), {'ASIN': ASIN, '当前售价': '￥1'}, SCHEMA)['fields'])
 
     def test_snapshot_price_or_unconfirmed_delivery_preserves_existing_current_price(self):
         before = {'ASIN': ASIN, '当前售价': '￥100', '价格波动（超10%）': ['是']}

@@ -331,6 +331,45 @@ class CoordinationTests(Fixture):
         schedule = json.loads((self.root / 'run' / 'schedule.json').read_text())
         self.assertEqual(schedule['batches']['2:group:BBT E31']['records'], 4)
 
+    def test_group_price_is_finalized_once_for_all_designated_records_in_due_group(self):
+        house, first, second, other = 'B094MLJ8CM', 'B09DG8VSTC', 'B0GHTRQLZS', 'B09V7GBQ33'
+        source = [(house, 'Bamboost', '', 9999), (first, 'OtherOne', '200+', 1110),
+                  (second, 'OtherTwo', '100+', 1000), (A, 'ＢＢＴ＼ＢＡＭＢＯＯＳＴ', '', 800),
+                  (other, 'HOUQUA', '', 888)]
+        rows = rows_for([item[0] for item in source])
+        for index, (row, (_, brand, sales, price)) in enumerate(zip(rows, source)):
+            row.update({'标题': '既存商品', '品牌': brand, '子体销量': sales, '当前售价': f'￥{price:,}',
+                        '分组': 'Due' if index < 4 else 'Other', '抓取频率': ['每天' if index < 3 else '一周一次'],
+                        '是否原装': ['否'] if index in (1, 2) else [], '价格波动（超10%）': ['否']})
+        rows[1]['价格波动（超10%）'] = ['是']
+        remote = Remote(rows)
+        client = remote.client(self.root)
+        client.fields = lambda _: SCHEMA + [{'id': 'fldFrequency', 'name': '抓取频率', 'type': 'select'}]
+
+        def collect(asin, output, scope, _):
+            _, brand, sales, price = next(item for item in source if item[0] == asin)
+            snapshot = dict(product(), asin=asin, title='商品 ' + asin, status='ok', brand=brand,
+                            child_monthly_purchased=sales or None, price=price)
+            write_json(Path(output) / 'products.json', {'format': 'amazon-jp-competitor-tracking-v1',
+                       'requested_asins': [asin], 'window': scope, 'products': [snapshot]})
+            return {'status': 'ok'}
+
+        result = plan(client, self.queue, URL, self.root / 'run', scheduled=True, schedule_day=date(2026, 11, 26))
+        self.assertEqual(result['scheduled_records'], 3)
+        job_id = result['job_id']
+        partial = work(self.queue, job_id, client_factory=remote.client, collector=collect, max_items=1)
+        self.assertEqual(partial['status'], 'in_progress')
+        self.assertEqual(remote.rows[0]['价格波动（超10%）'], ['否'])
+        done = work(self.queue, job_id, client_factory=remote.client, collector=collect)
+        self.assertEqual(done['group_price']['updated_records'], 2)
+        self.assertEqual(remote.rows[0]['是否原装'], ['否'])
+        self.assertEqual([row['价格波动（超10%）'] for row in remote.rows], [['是'], ['是'], ['否'], ['是'], ['否']])
+        self.assertEqual(remote.writes[-1], {'rec0': {'fldFluctuation': ['是']}, 'rec3': {'fldFluctuation': ['是']}})
+        writes = len(remote.writes)
+        retry = work(self.queue, job_id, client_factory=remote.client, collector=collect)
+        self.assertEqual(retry['group_price'], done['group_price'])
+        self.assertEqual(len(remote.writes), writes)
+
     def test_nightly_stops_on_rate_limit_and_resumes_the_same_day_without_rewriting(self):
         rows = rows_for([A, B, C])
         for row in rows:
@@ -630,7 +669,7 @@ class SyncTests(Fixture):
                 self.assertFalse(remote.writes)
                 self.assertEqual(result['queue']['items'][0]['error'], 'TASK_PRODUCT_OR_WINDOW_MISMATCH')
 
-    def test_committed_write_recovers_after_crash_without_recollecting_or_overwriting_price_flag(self):
+    def test_committed_write_recovers_after_crash_without_recollecting_or_writing_group_flag(self):
         rows = rows_for([A])
         rows[0]['当前售价'] = '￥100'
         rows[0]['标题'] = 'Old'
@@ -642,7 +681,8 @@ class SyncTests(Fixture):
         result = work(self.queue, job, client_factory=remote.client, collector=remote.collect)
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(len(remote.writes), 1)
-        self.assertEqual(remote.rows[0]['价格波动（超10%）'], ['是'])
+        self.assertEqual(remote.rows[0]['当前售价'], '￥1,852')
+        self.assertNotIn('价格波动（超10%）', remote.rows[0])
         self.assertEqual([x for x in remote.events if x[0] == 'collect'], [('collect', A)])
 
     def test_partial_data_written_then_all_workers_wait_on_verification(self):

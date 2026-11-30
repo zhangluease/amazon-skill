@@ -11,6 +11,7 @@ import time
 import uuid
 
 from competitor_core import ApiError, BROWSER_OFFER_SOURCE, CHANGE_SCHEMA, write_json, is_login_mask, number
+from feishu_competitor_rules import listing_originality
 from feishu_plan import cell_text, parse_table_url, create_plan
 
 CLI_VERSION = json.loads((Path(__file__).parents[1] / 'package.json').read_text(encoding='utf-8'))['feishu_cli_version']
@@ -197,7 +198,7 @@ TEXT_FIELDS = {'标题': 'title', '品牌': 'brand', '父体销量': 'parent_sal
                '评论分数': 'rating', '变体数': 'variation_count', '链接': 'url'}
 
 
-def build_patch(product, before, schema, *, price_baseline=None):
+def build_patch(product, before, schema, *, original_references=None):
     """Only known, evidenced values are written; unknowns preserve existing cells."""
     if any(is_login_mask(value) for value in product.values()):
         raise ApiError('FEISHU_SOURCE_REQUIRES_LOGIN')
@@ -225,11 +226,6 @@ def build_patch(product, before, schema, *, price_baseline=None):
              and destination.get('country_code') == 'JP'
              and price_source in ('amazon_jp_verified_delivery.price', BROWSER_OFFER_SOURCE + '.price') else None)
     put('当前售价', f'￥{price:,.0f}' if price is not None else None, 'text')
-    baseline_record = before if price_baseline is None else price_baseline
-    previous_price = re.fullmatch(r'\s*[￥¥]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*', cell_text(baseline_record.get('当前售价')))
-    baseline = float(previous_price[1].replace(',', '')) if previous_price else None
-    fluctuation = abs(price - baseline) / baseline > .10 if baseline and price is not None else None
-    put('价格波动（超10%）', ['是' if fluctuation else '否'] if type(fluctuation) is bool else None, 'select')
     put('大类排名', f'#{product["root_rank"]:g} {product.get("root_category") or ""}'.strip()
         if product.get('root_rank') is not None else None, 'text')
     put('小类排名', '；'.join(f'#{item["rank"]} {item.get("label") or ""}'.strip()
@@ -239,7 +235,7 @@ def build_patch(product, before, schema, *, price_baseline=None):
     stock = product.get('stock')
     put('库存状态（是/否）断货', ['是' if stock == 'out_of_stock' else '否']
         if stock in ('in_stock', 'out_of_stock') else None, 'select')
-    original = product.get('title_original_claim')
+    original = listing_originality(product, before, original_references or {})
     put('是否原装', ['是' if original else '否'] if type(original) is bool else None, 'select')
     history = product.get('history', {})
     marker = product.get('media_change_observed') if history.get('schema') == CHANGE_SCHEMA else None
@@ -253,9 +249,9 @@ def build_patch(product, before, schema, *, price_baseline=None):
             'skipped': skipped}
 
 
-def apply_one(client, target, schema, before, product, *, price_baseline=None, ownership_check=None):
+def apply_one(client, target, schema, before, product, *, original_references=None, ownership_check=None):
     record_id = before['record_id']
-    patch = build_patch(product, before, schema, price_baseline=price_baseline)
+    patch = build_patch(product, before, schema, original_references=original_references)
     if ownership_check:
         ownership_check()
     current = client.records(target, schema, [record_id])

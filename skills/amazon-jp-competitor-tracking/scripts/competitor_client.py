@@ -96,10 +96,11 @@ def apply_offer(result, snapshot, source):
     if not result['title'] and offer_title:
         result['title'] = offer_title
         sources['title'] = source + '.title'
-        original = title_original_claim(result['title'])
+    if offer_title and result.get('title_original_claim') is None:
+        original = title_original_claim(offer_title)
         if original is not None:
             result['title_original_claim'] = original
-            sources['title_original_claim'] = 'explicit_listing_title'
+            sources['title_original_claim'] = source + '.title'
     image = safe_image(offer.get('main_image'))
     if image:
         result['main_image'] = image

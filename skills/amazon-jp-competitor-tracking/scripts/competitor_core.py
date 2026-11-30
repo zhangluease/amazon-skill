@@ -545,10 +545,11 @@ def apply_package_image_review(product, review):
 
 def title_original_claim(title):
     """Report the listing's explicit claim, without inferring physical authenticity."""
-    text = title or ''
-    if re.search(r'互換|非純正|純正品では(?:ありません|ない)|compatible|non[- ]?original', text, re.I):
+    text = unicodedata.normalize('NFKC', title or '')
+    if re.search(r'互換|非純正|汎用品|社外品|(?:純正品?|正規品)(?:では(?:ありません|ない)|(?:と)?同等|の代替|対応)|'
+                 r'非原装|非原廠|\bcompatible\b|\baftermarket\b|\b(?:non[- ]?|not\s+)(?:original|genuine)\b', text, re.I):
         return False
-    if re.search(r'純正|正規品|【正品】', text):
+    if re.search(r'純正|正規品|【正品】|【原装】|\bgenuine\b', text, re.I):
         return True
     return None
 
