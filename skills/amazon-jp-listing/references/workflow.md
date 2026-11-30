@@ -4,6 +4,8 @@
 
 ## 1. 画像与导入
 
+先确认用户给出的品类，再创建任务。按 [Skill 入口](../SKILL.md#入口参数) 将品类写入画像 `category`。
+
 ```sh
 python3 "SKILL/scripts/listing_environment.py" init --run-dir "RUN"
 python3 "SKILL/scripts/import_keywords.py" --files "词表.xlsx" "补充词表.csv" --run-dir "RUN"
@@ -40,7 +42,7 @@ export 自带分类与导出检查；三个词池和 04 标注由工具生成，
 
 ## 3. 写作与覆盖
 
-按[日文字段规则](japanese-listing.md)写 `05_title_keywords.json` 和 `listing.json`。05 记录候选、必保词、实际投放与 field_strategy；候选数量按实际需要安排。主题按本品购买问题选取，长适配名单按每条全文 250 字符分组，位置不足时优先让出独立性能点，并在 exceptions 记录取舍。若五条仍超限，保留完整草稿和失败状态。标题记录已确认品牌、适用的目标品番、完整品名及用途或适配关系。小标题按本品选购条件安排机型、规格或用途，已知装数与组成集中放在末尾。仅使用已给定竞品结论辅助选题，不追加调研前置条件。文案还包含属性建议、本品关键买家问题及图片／A+ 策划；资料没有答案时记未声明，不凑问答数量。
+按[日文字段规则](japanese-listing.md)及画像 `category` 对应的布局写 `05_title_keywords.json` 和 `listing.json`。05 记录候选、必保词、实际投放与 field_strategy；候选数量按实际需要安排。长适配名单按每条全文 250 字符分组，位置不足时按品类布局让位，并在 exceptions 记录取舍。若五条仍超限，保留完整草稿和失败状态。仅使用已给定竞品结论辅助选题，不追加调研前置条件。文案还包含属性建议、本品关键买家问题及图片／A+ 策划；资料没有答案时记未声明，不凑问答数量。
 
 ```sh
 python3 "SKILL/scripts/keyword_quality.py" coverage --run-dir "RUN" --write-placement
@@ -64,6 +66,8 @@ python3 "SKILL/scripts/listing_quality.py" review-template --profile "RUN/01_pro
 ```
 
 对照原资料和最终内容填写复核依据：品名、语言、事实、实际用词、字段布局、适配清单与画面，以及七个前台位置的数量／关系一致性、性能／更换／品质声明的依据、模板占位符和教学文字清理。确有未解决问题时保持 pending／fail，不机械填 pass；独立复审者按需要使用。后端通过要求退出码 0、ok=true、errors=[]。
+
+`field_layout` 按 `category` 对应的布局复核。
 
 日语审稿时，先单独通读日文成稿，看标题、小标题、五点、商品描述及图上文字能否直接读懂，再对照本品资料确认润色保留了事实。复核记录引用实际句段，说明具体改动或判定依据。文案有改动时同步更新实际词位和相关检查。
 

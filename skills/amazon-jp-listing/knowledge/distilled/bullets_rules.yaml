@@ -19,7 +19,7 @@ rules:
 - id: bullets_decision_order
   type: editorial
   source_id: user_writing_sop_20261118
-  prompt_fragment: 按本品购买问题安排实售内容、使用价值、选购条件、使用／维护和购买注意事项。按实际情况选用和排序，需更换且有依据的商品才用更换主题。长适配名单按每条 250 字符分组，通常占 2–3 条。位置不足时优先合并或省略独立性能点，保留完整名单和适配限制；缺乏某主题依据时以其他真实购买信息替代，记录缺口，不虚构卖点。已有竞品结论只用于选题，不强制重新调研。
+  prompt_fragment: 按本品购买问题安排主题，需更换且有依据的商品才用更换主题。长适配名单按每条 250 字符分组，通常占 2–3 条。位置不足时按品类布局让位；默认优先合并或省略独立性能点。保留完整名单和适配限制。缺乏某主题依据时以其他真实购买信息替代，记录缺口，不虚构卖点。已有竞品结论只用于选题，不强制重新调研。
 - id: bullets_complete_compatibility
   type: required
   source_id: user_compatibility_lists_20261112

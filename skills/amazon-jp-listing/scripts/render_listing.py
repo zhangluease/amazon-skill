@@ -477,7 +477,7 @@ def build_report(run_dir: Path, generated_at=None):
     fingerprints = {f"{key}_sha256": hashlib.sha256(snapshots[FILES[key]]).hexdigest() if snapshots[FILES[key]] is not None else None for key in ("profile", "listing", "qa")}
     evidence_fingerprints = {f"{key}_sha256": canonical_fingerprint(data[key]) for key in ("review", "backend")}
     policy, _ = read_json(POLICY_PATH, required=True)
-    evidence_fingerprints["rules_sha256"] = rules_fingerprint(policy)
+    evidence_fingerprints["rules_sha256"] = rules_fingerprint(policy, profile.get("category"))
     keywords = current_keyword_stage(run_dir)
     evidence_fingerprints["keywords_sha256"] = canonical_fingerprint(keywords)
     validation = effective_status(data["validation"], fingerprints, gaps, evidence_fingerprints)

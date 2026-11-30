@@ -623,6 +623,29 @@ class JapaneseListingTests(unittest.TestCase):
                     self.assertIn("Found %d distinct confirmed model IDs" % expected_count, counts[0]["message"])
                     self.assertEqual(counts[0]["severity"], "warning")
 
+    def test_cleaning_filter_category_uses_its_layout_without_changing_default(self):
+        profile, listing, groups = jp_compatibility_fixture()
+        profile.update(compatibility_basis="model", compatibility_reason="synthetic: device model fit")
+        listing["item_highlight"] = "交換フィルター " + "・".join(groups[0][:4]) + "対応"
+        listing["bullets"][2] = "対応機種：" + "・".join(groups[2][1:])
+        listing_path = write(self.run, "listing.json", listing)
+        policy = quality.load_json(quality.POLICY_PATH)
+        default_rules = quality.rules_fingerprint(policy)
+        for category, uses_default in (("加湿网", True), ("吸尘器滤网", False), ("扫地机滤网", False)):
+            with self.subTest(category=category):
+                profile["category"] = category
+                profile_path = write(self.run, "01_product_profile.json", profile)
+                review = quality.make_review_template(profile_path, listing_path)
+                guidance = next(record["guidance"] for record in review["records"] if record["check"] == "field_layout")
+                self.assertEqual("cleaning-filters.md" in guidance, not uses_default)
+                self.assertEqual(review["rules_sha256"] == default_rules, uses_default)
+                validation = quality.validate_bundle(profile, listing, review=review)
+                codes = {issue["code"] for issue in validation["issues"]}
+                self.assertEqual("highlight_model_count" in codes, uses_default)
+                self.assertIn("compatibility_model_missing", codes)
+                self.assertNotIn("review_rules_stale", codes)
+                self.assertEqual(validation["evidence_fingerprints"]["rules_sha256"], review["rules_sha256"])
+
     def test_japanese_bullet_labels_preserve_latin_keyword_spelling(self):
         self.listing["bullets"][0] = "【Ag+ フィルター】表記の確認用ソフトウェアテストです。"
         self.assertNotIn("bullet_format", {i["code"] for i in quality.check_local(self.profile, self.listing)})

@@ -22,7 +22,7 @@ from pathlib import Path
 from listing_scope import require_single_product
 from model_ids import normalize_model, model_pattern, valid_model_list
 from bullet_text import split_bullet
-from policy_rules import rules_fingerprint
+from policy_rules import category_field_layout, rules_fingerprint
 
 _BACKEND_SPEC = importlib.util.spec_from_file_location("listing_backend_cli", Path(__file__).with_name("backend_cli.py"))
 backend_cli = importlib.util.module_from_spec(_BACKEND_SPEC)
@@ -261,6 +261,9 @@ def _check_local(profile, listing, qa=None):
         return issues
     policy = load_json(POLICY_PATH)
     limits = policy["default_limits"]
+    layout = category_field_layout(policy, profile.get("category"))
+    highlight_model_target = layout.get("highlight_representative_models",
+                                        policy["editorial_targets"]["highlight_representative_models"])
     try:
         require_single_product(profile, listing)
     except ValueError as error:
@@ -638,8 +641,8 @@ def _check_local(profile, listing, qa=None):
             elif not any(entry["fact_ids"] & claim_fact_refs.get((target, field), set()) for field in locations):
                 add("compatibility_unreferenced", "listing." + str(target) + ".bullets",
                     "Model requires an applicable compatibility fact reference in the containing bullet: " + model)
-        if basis == "model" and expected_models and nonempty(highlight):
-            representative_count = min(len(expected_models), policy["editorial_targets"]["highlight_representative_models"])
+        if highlight_model_target is not None and basis == "model" and expected_models and nonempty(highlight):
+            representative_count = min(len(expected_models), highlight_model_target)
             if highlight_models != representative_count:
                 add("highlight_model_count", "listing." + str(target) + ".item_highlight",
                     "Found %d distinct confirmed model IDs (target %d). Reserve space for the pack contents first."
@@ -803,6 +806,9 @@ def make_review_template(profile_path, listing_path, qa_path=None, previous=None
     profile, listing = load_json(profile_path), load_json(listing_path)
     qa = load_json(qa_path) if qa_path else None
     policy = load_json(POLICY_PATH)
+    category = profile.get("category")
+    layout = category_field_layout(policy, category)
+    rules_sha256 = rules_fingerprint(policy, category)
     targets = ["single"]
     current = target_fingerprints(profile, listing, qa)
     keyword_fps = keyword_review_fingerprints(Path(listing_path).parent)
@@ -810,7 +816,7 @@ def make_review_template(profile_path, listing_path, qa_path=None, previous=None
     required = {(target, check) for target in targets for check in policy["semantic_checks"]}
     required |= {("media", check) for check in policy["media_checks"]}
     if (isinstance(previous, dict) and isinstance(previous.get("target_fingerprints"), dict)
-            and previous.get("rules_sha256") == rules_fingerprint(policy)):
+            and previous.get("rules_sha256") == rules_sha256):
         old_fps = previous["target_fingerprints"]
         keywords_same = previous.get("keyword_fingerprints") == keyword_fps
         for record in _list(previous.get("records")):
@@ -826,15 +832,18 @@ def make_review_template(profile_path, listing_path, qa_path=None, previous=None
                 for check in policy["media_checks"]]
     for record in records:
         guidance = policy.get("semantic_guidance", {}).get(record["check"])
+        if layout and record["check"] == "field_layout":
+            guidance = (f"按品类「{category}」的布局文档 {layout['reference']} 核对 05.field_strategy 和实际文案。"
+                        "逐项核对标题、亮点和五点的内容分工、选词、格式与取舍依据。")
         if guidance:
             record["guidance"] = guidance
     return {"schema_version": "2.1", "fingerprints": file_fingerprints(profile_path, listing_path, qa_path),
-            "rules_sha256": rules_fingerprint(policy),
+            "rules_sha256": rules_sha256,
             "target_fingerprints": current,
             "keyword_fingerprints": keyword_fps,
             "carried_over": len(kept),
             "records": records,
-            "limitations": "Review actual copy, facts, images, keyword_usage, field_layout and compatibility_models against 03_keyword_decisions/05_title_keywords; do not mechanically mark pass. Review actual used keywords and related intents, not every unused or excluded term. Check title traffic priority, pack quantity in highlights, all five bullet openings and material/size placement, as well as full-intent use, paraphrases and backend word order; references verify scope, not semantic truth."}
+            "limitations": "Review actual copy, facts, images, keyword_usage, field_layout and compatibility_models against 03_keyword_decisions/05_title_keywords; do not mechanically mark pass. Review actual used keywords and related intents, not every unused or excluded term. Check title, highlight and bullet placement against the selected category layout, as well as full-intent use, paraphrases and backend word order; references verify scope, not semantic truth."}
 
 
 def keyword_review_fingerprints(run_dir):
@@ -858,6 +867,7 @@ def validate_bundle(profile, listing, qa=None, review=None, backend=None, finger
     local_errors = sum(i["severity"] == "error" for i in issues)
     local_status = "failed" if local_errors else "incomplete" if any(i["severity"] == "incomplete" for i in issues) else "passed"
     expected = load_json(POLICY_PATH)
+    rules_sha256 = rules_fingerprint(expected, _dict(profile).get("category"))
     targets = ["single"]
     required = {(str(target), check) for target in targets for check in expected["semantic_checks"]}
     required |= {("media", check) for check in expected["media_checks"]}
@@ -867,7 +877,7 @@ def validate_bundle(profile, listing, qa=None, review=None, backend=None, finger
     elif not isinstance(review, dict):
         add("review_invalid", "semantic", "Semantic review must be an object")
     else:
-        if review.get("rules_sha256") != rules_fingerprint(expected):
+        if review.get("rules_sha256") != rules_sha256:
             add("review_rules_stale", "semantic.rules_sha256", "Content review is not bound to the current writing and validation rules; regenerate the checklist and review it", "incomplete")
         stale_targets = set()
         if isinstance(review.get("target_fingerprints"), dict):
@@ -954,7 +964,7 @@ def validate_bundle(profile, listing, qa=None, review=None, backend=None, finger
             "evidence_fingerprints": {"review_sha256": canonical_sha256(review) if review is not None else None,
                                       "backend_sha256": canonical_sha256(backend) if backend is not None else None,
                                       "keywords_sha256": canonical_sha256(keywords),
-                                      "rules_sha256": rules_fingerprint(expected)},
+                                      "rules_sha256": rules_sha256},
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "local": {"status": local_status, "error_count": local_errors},
             "semantic": {"status": semantic_status}, "backend": {"status": backend_status},
