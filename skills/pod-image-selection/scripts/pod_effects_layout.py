@@ -102,10 +102,9 @@ def finalize(manifest_file, ratio, out, detail_sources=None):
         raise ValueError("最终图片请使用独立目录，不能覆盖原始效果图")
     sizes = [effect_sizes(width, height, requested) for _, _, width, height in sources]
     detail_sources = detail_sources or {}
-    enlarged_views = {str(effect["view_id"]) for (effect, _, width, height), (_, content) in zip(sources, sizes)
-                      if content != (width, height)}
-    if unknown := detail_sources.keys() - enlarged_views:
-        raise ValueError(f"仅需实际放大的视角可使用超分候选：{', '.join(sorted(unknown))}")
+    exported_views = {str(effect["view_id"]) for effect, _, _, _ in sources}
+    if unknown := detail_sources.keys() - exported_views:
+        raise ValueError(f"增强候选对应的视角未导出：{', '.join(sorted(unknown))}")
     dimensions = {canvas for canvas, _ in sizes}
     ratios = {format_ratio(canvas) for canvas in dimensions}
     if any(canvas != (width, height) and canvas[0] * canvas[1] > MAX_PIXELS
@@ -135,12 +134,12 @@ def finalize(manifest_file, ratio, out, detail_sources=None):
         upscaled = content_size != (source_width, source_height)
         try:
             with Image.open(source) as opened, ImageOps.exif_transpose(opened) as image:
-                unchanged = (image.size == canvas_size == content_size and opened.getexif().get(274, 1) == 1
-                             and opened.format in ("PNG", "JPEG"))
-                extension = "jpg" if unchanged and opened.format == "JPEG" else "png"
+                copy_original = (detail_source is None and image.size == canvas_size == content_size
+                                 and opened.getexif().get(274, 1) == 1 and opened.format in ("PNG", "JPEG"))
+                extension = "jpg" if copy_original and opened.format == "JPEG" else "png"
                 file = f"effect-{index:02d}-{identifier}.{extension}"
                 target = out / file
-                if unchanged:
+                if copy_original:
                     copyfile(source, target)
                 else:
                     content = image.convert("RGBA")
@@ -157,11 +156,12 @@ def finalize(manifest_file, ratio, out, detail_sources=None):
                 "source_width": source_width, "source_height": source_height,
                 "aspect_ratio": format_ratio(canvas_size), "upscaled": upscaled,
                 "resize_method": "lanczos" if upscaled else "original",
-                "capture_method": effect.get("method"), "method": "original_copy" if unchanged else "ratio_canvas",
+                "capture_method": effect.get("method"), "method": "original_copy" if copy_original else "ratio_canvas",
                 "content_box": [x, y, x + content_width, y + content_height],
                 "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
             if detail is not None:
-                entry.update(resize_method="ai_super_resolution", detail_source=detail)
+                entry.update(resize_method="ai_super_resolution" if upscaled else "detail_enhancement",
+                             detail_source=detail)
             result["effects"].append(entry)
         except (OSError, ValueError) as error:
             problem = {"view_id": identifier, "code": "EFFECT_RATIO_PROCESSING_FAILED"}
@@ -186,7 +186,7 @@ def main():
     parser.add_argument("--ratio", help="Optional width:height. Undersized effects default to 1:1.")
     parser.add_argument("--out", required=True)
     parser.add_argument("--detail-source", action="append", default=[], metavar="VIEW_ID=FILE",
-                        help="Visually checked super-resolution candidate for a view that needs enlargement")
+                        help="Visually checked detail candidate for a specific exported view")
     args = parser.parse_args()
     try:
         detail_sources = {}

@@ -77,6 +77,28 @@ class PodArtworkTests(unittest.TestCase):
                 self.assertEqual(image.size, (2000, 2000))
                 self.assertEqual(image.getpixel((1000, 1000)), (0, 128, 128, 128))
 
+    def test_already_sized_artwork_can_be_enhanced_without_resizing_or_replacing_source(self):
+        import pod_image_size
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, candidate = root / "source.png", root / "candidate.png"
+            size = (2400, 2000)
+            Image.new("RGBA", size, (20, 20, 20, 128)).save(source)
+            Image.new("RGB", size, "teal").save(candidate)
+            original = source.read_bytes()
+
+            unchanged = pod_image_size.size_file(source, root / "unchanged.png")
+            self.assertEqual(Path(unchanged["file"]).read_bytes(), original)
+            info = pod_image_size.size_file(source, root / "enhanced.png", candidate)
+            self.assertFalse(info["upscaled"])
+            self.assertEqual(info["resize_method"], "detail_enhancement")
+            self.assertEqual(info["detail_source"]["sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+            with Image.open(info["file"]) as image:
+                self.assertEqual(image.size, size)
+                self.assertEqual(image.getpixel((100, 100)), (0, 128, 128, 128))
+            self.assertEqual(source.read_bytes(), original)
+
     def test_white_background_removed_but_enclosed_white_preserved(self):
         image = Image.new("RGBA", (100, 100), "white")
         draw = ImageDraw.Draw(image)

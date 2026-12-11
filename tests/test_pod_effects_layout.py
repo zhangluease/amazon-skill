@@ -155,8 +155,8 @@ class FinalEffectsLayoutTests(unittest.TestCase):
         candidate = self.root / 'candidate.png'
         Image.new('RGB', (2100, 2100), 'teal').save(candidate)
         output = self.root / 'enhanced'
-        with self.assertRaisesRegex(ValueError, '102'):
-            layout.finalize(source, '4:5', output, {'102': candidate})
+        with self.assertRaisesRegex(ValueError, '999'):
+            layout.finalize(source, '4:5', output, {'999': candidate})
         result = layout.finalize(source, '4:5', output, {'101': candidate})
         selected, original = result['effects']
         self.assertEqual(selected['resize_method'], 'ai_super_resolution')
@@ -167,6 +167,25 @@ class FinalEffectsLayoutTests(unittest.TestCase):
             self.assertEqual(image.getpixel((1000, 1000)), (0, 128, 128))
         self.assertEqual(original['resize_method'], 'original')
         self.assertEqual((output / original['file']).read_bytes(), (source.parent / data['effects'][1]['file']).read_bytes())
+
+    def test_already_sized_view_can_be_enhanced_with_or_without_padding(self):
+        source, data = self.source(sizes=((2400, 2000), (2400, 2400)))
+        candidate = self.root / 'candidate.png'
+        Image.new('RGB', (2400, 2000), 'teal').save(candidate)
+        for ratio, top in [(None, 0), ('1:1', 200)]:
+            with self.subTest(ratio=ratio):
+                output = self.root / f'enhanced-{top}'
+                result = layout.finalize(source, ratio, output, {'101': candidate})
+                selected, original = result['effects']
+                self.assertFalse(selected['upscaled'])
+                self.assertEqual(selected['resize_method'], 'detail_enhancement')
+                self.assertEqual(selected['content_box'], [0, top, 2400, top + 2000])
+                with Image.open(output / selected['file']) as image:
+                    self.assertEqual(image.size, (2400, 2000 + 2 * top))
+                    self.assertEqual(image.getpixel((0, 0)), (255, 255, 255) if top else (0, 128, 128))
+                    self.assertEqual(image.getpixel((0, top)), (0, 128, 128))
+                untouched = source.parent / data['effects'][1]['file']
+                self.assertEqual((output / original['file']).read_bytes(), untouched.read_bytes())
 
 
 if __name__ == '__main__':
