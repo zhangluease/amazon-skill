@@ -1,6 +1,8 @@
 ---
 name: pod-image-selection
 description: 为POD选图、制作效果图并保存设计。按关键词获取Amazon美国站竞品销量和主图供多选，以所选主图在花瓣以图搜图并筛选素材；处理水印、尺寸与透明底，单次上传复制到PODQHY全部设计面，导出全部效果图后命名保存设计。
+metadata:
+  version: "1.0.0"
 ---
 
 # POD选图

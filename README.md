@@ -62,6 +62,8 @@ node skills/amazon-jp-competitor-tracking/scripts/competitor.cjs collect \
 
 ## POD 选图
 
+版本号记录在 `SKILL.md` 的 `metadata.version`。兼容性修复递增补丁版本号，新增向后兼容的功能递增次版本号，破坏兼容性的改动递增主版本号。发布标签可用 `pod-image-selection-v<版本号>`，便于按技能查找发布记录。
+
 [pod-image-selection](skills/pod-image-selection/SKILL.md) 输入关键词，匿名获取Amazon美国站搜索结果ASIN，用卖家精灵查询父体销量和主图，按销量降序展示全部有效候选；用户多选后直接以主图到花瓣以图搜图，再看图初筛参考素材。花瓣图片上传需要登录，专用会话可复用。默认搜索第一页，配送目的地（Deliver to）按国家选择美国，不指定邮编；可通过 `--amazon-country JP` 改为配送到日本，搜索站点仍为Amazon.com。需要美国具体地区时可选用 `--amazon-zip`；Amazon和销量取数使用HTTP。
 
 ```text
