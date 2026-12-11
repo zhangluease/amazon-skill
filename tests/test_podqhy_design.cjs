@@ -7,9 +7,9 @@ const crypto = require('node:crypto');
 const { findPlaywright } = require('../skills/pod-image-selection/scripts/environment.cjs');
 const { closeOwnedBrowser } = require('../skills/pod-image-selection/scripts/browser_lifecycle.cjs');
 const runtime = findPlaywright();
-let copyArtworkToAll, saveDesign, readDesignFingerprint;
+let copyArtworkToAll, reviewArtworkPlacement, saveDesign, readDesignFingerprint;
 test.before(async () => {
-  ({ copyArtworkToAll, saveDesign } = await import('../skills/pod-image-selection/scripts/podqhy_design.mjs'));
+  ({ copyArtworkToAll, reviewArtworkPlacement, saveDesign } = await import('../skills/pod-image-selection/scripts/podqhy_design.mjs'));
   ({ readDesignFingerprint } = await import('../skills/pod-image-selection/scripts/podqhy_effects.mjs'));
 });
 const url = 'https://www.podqhy.com/edit?colorId=999';
@@ -76,6 +76,21 @@ test('empty source and mixed occupied targets stop before copying',
     await f.page.locator('li[data-fid="2"] img').evaluate((img, src) => img.setAttribute('src', src), filled);
     await assert.rejects(copyArtworkToAll(f.page, { flatList: f.flatList, sourceSurfaceId: 1 }), { code: 'COPY_TARGET_NOT_EMPTY' });
     assert.equal(await f.page.evaluate(() => window.copyClicks), 0);
+  });
+
+test('placement review distinguishes equal-scale crops from image and group distortion',
+  { skip: !runtime.playwright, timeout: 10000 }, async t => {
+    const { page } = await fixture(t);
+    const preview = (w, h, preserve, transform = '') => svg(`<g transform="${transform}"><image href="data:image/png;base64,${pixel}" width="${w}" height="${h}" preserveAspectRatio="${preserve}"/></g>`);
+    const thumbnails = [preview(40, 40, 'xMidYMid slice', 'rotate(25)'),
+      preview(40, 40, 'none'), preview(80, 40, 'none', 'scale(1, 0.75)')];
+    await page.locator('#editFlatList1 img').evaluateAll((images, sources) => {
+      images.forEach((image, i) => image.setAttribute('src', sources[i]));
+    }, thumbnails);
+    const artwork = { upload_plan: { width: 4000, height: 2000, surface_ids: [1, 2, 3] } };
+    const reviewed = await reviewArtworkPlacement(page, { artwork });
+    assert.deepEqual(reviewed.map(item => [item.surface_id, item.status]),
+      [['1', 'proportional'], ['2', 'distorted'], ['3', 'distorted']]);
   });
 
 test('saves a mixed-size delivery meeting the 2000 px minimum and never resubmits',

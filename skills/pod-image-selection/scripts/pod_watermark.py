@@ -11,17 +11,49 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 
+def inspect(source, out):
+    """Export overlapping native-pixel crops and contrast views for visual review."""
+    source, out = Path(source).resolve(), Path(out).resolve()
+    with Image.open(source) as opened:
+        original = ImageOps.exif_transpose(opened).convert("RGBA")
+    visible = Image.alpha_composite(Image.new("RGBA", original.size, "#d9d9d9"), original).convert("RGB")
+    local_contrast = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+    tile_size, overlap = 640, 96
+    stride = tile_size - overlap
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError("Use an empty output directory for inspection")
+    tiles = []
+    for y in range(0, max(1, original.height - overlap), stride):
+        for x in range(0, max(1, original.width - overlap), stride):
+            box = (x, y, min(x + tile_size, original.width), min(y + tile_size, original.height))
+            crop = visible.crop(box)
+            enhanced = Image.fromarray(local_contrast.apply(np.asarray(crop.convert("L"))))
+            pair = Image.new("RGB", (2 * crop.width, crop.height))
+            pair.paste(crop, (0, 0))
+            pair.paste(enhanced, (crop.width, 0))
+            file = f"tile-{len(tiles) + 1:03d}.png"
+            pair.save(out / file)
+            tiles.append({"file": file, "source_box": box})
+    manifest = {"source": str(source), "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                "width": original.width, "height": original.height, "tiles": tiles,
+                "layout": ["original", "local_contrast"], "status": "pending_visual_review"}
+    (out / "watermark-inspection.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                                                  encoding="utf-8")
+    return manifest
+
+
 def period_offsets(periods, width, height):
     if not 1 <= len(periods) <= 2:
         raise ValueError("Repeat repair requires one or two measured --period dx,dy vectors")
     for dx, dy in periods:
-        if (dx == dy == 0) or abs(dx) >= width or abs(dy) >= height:
+        if not all(map(math.isfinite, (dx, dy))) or (dx == dy == 0) or abs(dx) >= width or abs(dy) >= height:
             raise ValueError("A repeat vector must connect distinct pixels within the source")
     if len(periods) == 2 and periods[0][0] * periods[1][1] == periods[0][1] * periods[1][0]:
         raise ValueError("Two repeat vectors must point in different directions")
     (ax, ay), (bx, by) = periods if len(periods) == 2 else (periods[0], (0, 0))
     steps = range(-3, 4)
-    offsets = {(a * ax + b * bx, a * ay + b * by) for a in steps
+    offsets = {(round(a * ax + b * bx, 6), round(a * ay + b * by, 6)) for a in steps
                for b in (steps if len(periods) == 2 else (0,))}
     offsets.discard((0, 0))
     return sorted(((dx, dy) for dx, dy in offsets if abs(dx) < width and abs(dy) < height),
@@ -30,21 +62,36 @@ def period_offsets(periods, width, height):
 
 def overlap_slices(shape, dx, dy):
     height, width = shape
-    left, right = max(0, -dx), min(width, width - dx)
-    top, bottom = max(0, -dy), min(height, height - dy)
-    return (np.s_[top:bottom, left:right], np.s_[top + dy:bottom + dy, left + dx:right + dx])
+    x0, x1 = math.floor(dx), math.ceil(dx)
+    y0, y1 = math.floor(dy), math.ceil(dy)
+    left, right = max(0, -x0), min(width, width - x1)
+    top, bottom = max(0, -y0), min(height, height - y1)
+    donors = [np.s_[top + y:bottom + y, left + x:right + x]
+              for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)]
+    return np.s_[top:bottom, left:right], donors
 
 
-def match_pattern(comparison, clean, details, target, donor):
+def shifted_patch(image, donors, dx, dy):
+    first, last = donors[0], donors[-1]
+    if len(donors) == 1:
+        return image[first]
+    rows, cols = first
+    patch = image[rows.start:last[0].stop, cols.start:last[1].stop]
+    shift = np.float32([[1, 0, dx % 1], [0, 1, dy % 1]])
+    return cv2.warpAffine(patch, shift, (cols.stop - cols.start, rows.stop - rows.start),
+                          flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+
+def match_pattern(source, donor, clean, details):
     # Measure independent evidence in clean textured areas. Uniform background is
     # common to many wrong shifts, so a flat overlap alone does not verify a repeat.
-    stride = max(1, int(math.sqrt(clean[target].size / 250_000)))
+    stride = max(1, int(math.sqrt(clean.size / 250_000)))
     sample = np.s_[::stride, ::stride]
-    valid = clean[target][sample] & clean[donor][sample]
-    textured = valid & (details[target][sample] | details[donor][sample])
+    valid = clean[sample]
+    textured = valid & details[sample]
     if np.count_nonzero(textured) < 24:
         return None
-    a, b = comparison[target][sample], comparison[donor][sample]
+    a, b = source[sample], donor[sample]
     error = np.abs(a[valid].astype(np.int16) - b[valid]).max(axis=1)
     detail_error = error[textured[valid]]
     if np.mean(error <= 18) < 0.95 or np.mean(detail_error <= 18) < 0.90:
@@ -59,19 +106,26 @@ def replace_from_repeats(original, masked, periods):
     kernel = np.ones((3, 3), np.uint8)
     safe = cv2.erode(known.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & (original[..., 3] > 0)
     rgb = original[:, :, :3]
-    # Smooth only the comparison for lossy downloads. Donor pixels remain untouched.
+    # Smooth only the comparison for lossy downloads. Interpolate donor pixels only for fractional shifts.
     comparison = cv2.GaussianBlur(original, (5, 5), 0.8)
     details = cv2.morphologyEx(comparison[..., :3], cv2.MORPH_GRADIENT, kernel).max(axis=2) >= 12
     verified = []
     for dx, dy in period_offsets(periods, original.shape[1], original.shape[0]):
-        target, donor = overlap_slices(masked.shape, dx, dy)
-        usable = remaining[target] & known[donor] & (original[target][..., 3] == original[donor][..., 3])
+        target, donors = overlap_slices(masked.shape, dx, dy)
+        alpha = original[..., 3]
+        usable = remaining[target].copy()
+        for donor in donors:
+            usable &= known[donor] & (alpha[target] == alpha[donor])
         if not np.any(usable):
             continue
-        agreement = match_pattern(comparison, safe, details, target, donor)
+        clean, textured = safe[target].copy(), details[target].copy()
+        for donor in donors:
+            clean &= safe[donor]
+            textured |= details[donor]
+        agreement = match_pattern(comparison[target], shifted_patch(comparison, donors, dx, dy), clean, textured)
         if agreement is None:
             continue
-        result[target][usable] = rgb[donor][usable]
+        result[target][usable] = shifted_patch(rgb, donors, dx, dy)[usable]
         remaining[target][usable] = False
         verified.append({"dx": dx, "dy": dy, "detail_agreement": agreement,
                          "restored_pixels": int(np.count_nonzero(usable))})
@@ -198,7 +252,7 @@ def rectangle(value):
 
 def period(value):
     try:
-        dx, dy = (int(part) for part in value.split(","))
+        dx, dy = (float(part) for part in value.split(","))
     except ValueError as exc:
         raise argparse.ArgumentTypeError("Use dx,dy") from exc
     return dx, dy
@@ -208,16 +262,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--inspect", action="store_true", help="Export native crops for watermark review without repair")
     parser.add_argument("--mask", help="Black background with white watermark pixels, at source size")
     parser.add_argument("--rect", action="append", type=rectangle, default=[], help="x0,y0,x1,y1; repeatable")
     parser.add_argument("--method", choices=("telea", "repeat"), default="telea")
-    parser.add_argument("--period", action="append", type=period, default=[], help="Measured repeat vector dx,dy; up to two")
+    parser.add_argument("--period", action="append", type=period, default=[],
+                        help="Measured repeat vector dx,dy in pixels, including decimals; up to two")
     parser.add_argument("--fill-flat", action="store_true", help="Use Telea for small, verified flat gaps after repeat repair")
     parser.add_argument("--radius", type=float, default=3)
     args = parser.parse_args()
     try:
-        result = repair(args.source, args.out, args.mask, args.rect, args.radius,
-                        method=args.method, periods=args.period, fill_flat=args.fill_flat)
+        if args.inspect:
+            if args.mask or args.rect or args.period or args.fill_flat or args.method != "telea" or args.radius != 3:
+                parser.error("--inspect only takes --source and --out")
+            result = inspect(args.source, args.out)
+        else:
+            result = repair(args.source, args.out, args.mask, args.rect, args.radius,
+                            method=args.method, periods=args.period, fill_flat=args.fill_flat)
     except (ValueError, OSError, cv2.error) as exc:
         parser.exit(1, str(exc) + "\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))

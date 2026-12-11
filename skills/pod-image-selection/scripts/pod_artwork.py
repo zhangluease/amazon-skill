@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare artwork for every editable POD surface (Pillow required)."""
 import argparse
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 
-from pod_image_size import MIN_SIDE, ensure_minimum
+from pod_image_size import MIN_SIDE, apply_detail_source, ensure_minimum
 
 UPLOAD_MAX_BYTES = 30 * 1024 * 1024
 
@@ -110,7 +111,7 @@ def encode_upload(image, max_bytes):
 
 
 def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
-            blank_threshold=0.08):
+            blank_threshold=0.08, *, detail_source=None):
     surfaces = editable_surfaces(template)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -124,7 +125,14 @@ def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
                     before["classification"] == "non_full_print" and
                     not before["has_transparency"])
     artwork = remove_edge_white(original, tolerance) if source_cutout else original
-    sized_artwork = ensure_minimum(artwork)
+    fit_scale = max if fit == "cover" else min
+    scales = {surface["id"]: fit_scale(Fraction(surface["width"], original.width),
+                                       Fraction(surface["height"], original.height)) for surface in surfaces}
+    required_scale = max(scales.values())
+    sized_artwork = ensure_minimum(artwork, placement_scale=required_scale)
+    detail = None
+    if detail_source is not None:
+        sized_artwork, detail = apply_detail_source(sized_artwork, detail_source)
     upload_image, payload, extension = encode_upload(sized_artwork, UPLOAD_MAX_BYTES)
     upload_sha256 = hashlib.sha256(payload).hexdigest()
     upload_file = out / f"upload-artwork-{upload_sha256[:16]}.{extension}"
@@ -134,7 +142,7 @@ def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
     resize = ImageOps.fit if fit == "cover" else ImageOps.contain
     # Lossless uploads are enlarged only for delivery. Produce smaller local
     # surface previews directly from the prepared native artwork.
-    preview_source = artwork if extension == "png" else upload_image
+    preview_source = artwork if extension == "png" and detail is None else upload_image
     for surface in surfaces:
         size = (surface["width"], surface["height"])
         if size not in prepared_sizes:
@@ -153,10 +161,9 @@ def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
         result, standardized, cutout = prepared_sizes[size]
         target = out / ("flat-%s.png" % surface["id"])
         result.save(target)
-        results.append(dict(surface, file=str(target.resolve()), mode=result.mode,
-                            upscaled=(max(size[0] / original.width, size[1] / original.height)
-                                      if fit == "cover" else
-                                      min(size[0] / original.width, size[1] / original.height)) > 1,
+        native_scale = scales[surface["id"]]
+        results.append(dict(surface, file=str(target.resolve()), mode=result.mode, upscaled=native_scale > 1,
+                            source_scale_for_placement=float(native_scale),
                             standardized_analysis=standardized,
                             background_action="remove_edge_connected_white" if cutout else "preserve",
                             analysis=analyze(result, tolerance, blank_threshold)))
@@ -179,7 +186,8 @@ def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
                 "upload_plan": {"strategy": "upload_once_copy_all",
                     "file": str(upload_file.resolve()),
                     "sha256": upload_sha256, "size_bytes": len(payload),
-                    "minimum_side": MIN_SIDE, "upscaled_to_minimum": sized_artwork is not artwork,
+                    "minimum_side": MIN_SIDE, "upscaled_to_minimum": min(original.size) < MIN_SIDE,
+                    "upscaled_for_template": required_scale > max(1, Fraction(MIN_SIDE, min(original.size))),
                     "resized_for_upload": False,
                     "width": upload_image.width, "height": upload_image.height,
                     "background_action": "remove_edge_connected_white" if source_cutout else "preserve",
@@ -188,6 +196,8 @@ def prepare(source, template, out, fit="cover", background="auto", tolerance=20,
                     "copy_position": "center", "per_surface_placement": fit,
                     "requires_surface_review": True},
                 "surfaces": results, "status": "prepared_pending_surface_review"}
+    if detail is not None:
+        manifest["upload_plan"]["detail_source"] = detail
     (out / "artwork-manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
     return manifest
 
@@ -201,11 +211,13 @@ def main():
     parser.add_argument("--background", choices=("auto", "preserve", "remove-white"), default="auto")
     parser.add_argument("--white-tolerance", type=int, default=20)
     parser.add_argument("--blank-threshold", type=float, default=0.08)
+    parser.add_argument("--detail-source", help="Visually checked detail candidate for the shared upload")
     args = parser.parse_args()
     if not 0 <= args.white_tolerance <= 255 or not 0 <= args.blank_threshold <= 1:
         parser.error("Tolerance must be 0–255 and blank threshold must be 0–1")
     manifest = prepare(args.source, json.loads(Path(args.template).read_text()), args.out,
-                       args.fit, args.background, args.white_tolerance, args.blank_threshold)
+                       args.fit, args.background, args.white_tolerance, args.blank_threshold,
+                       detail_source=args.detail_source)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 

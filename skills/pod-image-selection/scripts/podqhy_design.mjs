@@ -83,6 +83,54 @@ async function copyArtworkToAll(tab, { flatList, sourceSurfaceId } = {}) {
     requires_per_surface_placement_and_coverage_check: true };
 }
 
+async function reviewArtworkPlacement(tab, { artwork } = {}) {
+  editorKey(await tab.url());
+  const { width, height, surface_ids: surfaceIds } = artwork?.upload_plan || {};
+  if (![width, height].every(value => Number.isInteger(value) && value > 0) || !surfaceIds?.length)
+    throw failure('PLACEMENT_UPLOAD_PLAN_REQUIRED');
+  const api = tab.playwright || tab;
+  const flats = await readFlats(api, { editableOnly: true });
+  const expected = new Set(surfaceIds.map(String));
+  if (flats.length !== expected.size || new Set(flats.map(flat => flat.id)).size !== expected.size
+      || flats.some(flat => !expected.has(flat.id))) throw failure('COPY_SURFACE_LIST_MISMATCH');
+  return api.evaluate(({ previews, width, height }) => previews.map(({ id, thumbnail }) => {
+    const review = { surface_id: id, status: 'needs_visual_review' };
+    const encoded = /^data:image\/svg\+xml(;base64)?,([\s\S]+)$/.exec(thumbnail);
+    if (!encoded) return review;
+    const markup = encoded[1]
+      ? new TextDecoder().decode(Uint8Array.from(atob(encoded[2]), ch => ch.charCodeAt(0)))
+      : decodeURIComponent(encoded[2]);
+    const svg = new DOMParser().parseFromString(markup, 'image/svg+xml').documentElement;
+    const images = svg.querySelectorAll('.elementObj image');
+    if (svg.localName !== 'svg' || images.length !== 1) return review;
+    const image = images[0];
+    const [boxWidth, boxHeight] = ['width', 'height'].map(key => {
+      const value = image.getAttribute(key);
+      return /^\d*\.?\d+(?:px)?$/.test(value || '') ? parseFloat(value) : NaN;
+    });
+    if (!(boxWidth > 0 && boxHeight > 0)) return review;
+    let matrix = new DOMMatrix();
+    for (let node = image; node !== svg; node = node.parentElement) {
+      if (!['image', 'g'].includes(node.localName) || node.style.transform || !node.transform) return review;
+      const transform = node.transform.baseVal.consolidate();
+      if (transform) {
+        const { a, b, c, d, e, f } = transform.matrix;
+        matrix = new DOMMatrix([a, b, c, d, e, f]).multiply(matrix);
+      }
+    }
+    let x = boxWidth / width, y = boxHeight / height;
+    const [, align, sizing] = /^(?:defer\s+)?(\S+)(?:\s+(\S+))?/.exec(image.getAttribute('preserveAspectRatio') || '') || [];
+    if (align !== 'none') x = y = sizing === 'slice' ? Math.max(x, y) : Math.min(x, y);
+    const horizontal = Math.hypot(matrix.a, matrix.b), vertical = Math.hypot(matrix.c, matrix.d);
+    if (!(horizontal > 0 && vertical > 0)) return review;
+    const scaleX = x * horizontal, scaleY = y * vertical;
+    const stretch = Math.max(scaleX, scaleY) / Math.min(scaleX, scaleY) - 1;
+    const skew = Math.abs(matrix.a * matrix.c + matrix.b * matrix.d) / (horizontal * vertical);
+    return { surface_id: id, status: stretch > Math.max(0.005, 1 / Math.min(boxWidth, boxHeight)) || skew > 0.005
+      ? 'distorted' : 'proportional', scale_x: scaleX, scale_y: scaleY };
+  }), { previews: flats, width, height });
+}
+
 async function validateEffects(manifestFile, currentUrl, api) {
   const manifest = JSON.parse(await fs.readFile(manifestFile, 'utf8'));
   const expected = (manifest.expected_view_ids || []).map(String);
@@ -197,4 +245,4 @@ async function saveDesign(tab, { name, effectsManifest, out, allowIncompleteCove
   }
 }
 
-export { copyArtworkToAll, saveDesign };
+export { copyArtworkToAll, reviewArtworkPlacement, saveDesign };

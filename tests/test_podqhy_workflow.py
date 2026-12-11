@@ -188,6 +188,28 @@ class PodArtworkTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(Path(plan["file"]).read_bytes()).hexdigest(), plan["sha256"])
             self.assertEqual(len(list((Path(directory) / "out").glob("upload-*.png"))), 1)
 
+    def test_template_fit_plans_one_proportional_upload_and_reports_native_scale_after_enhancement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, candidate = root / "source.png", root / "detail.png"
+            Image.new("RGBA", (2200, 2000), (20, 20, 20, 128)).save(source)
+            Image.new("RGB", (2640, 2400), "teal").save(candidate)
+            template = {"data": [flat(1, 500, 2400), flat(2, 1100, 500)]}
+            manifest = art.prepare(source, template, root / "cover", detail_source=candidate)
+            self.assertEqual(manifest["source_size"], [2200, 2000])
+            self.assertAlmostEqual(manifest["surfaces"][0]["source_scale_for_placement"], 1.2)
+            self.assertTrue(manifest["surfaces"][0]["upscaled"])
+            self.assertFalse(manifest["surfaces"][1]["upscaled"])
+            plan = manifest["upload_plan"]
+            self.assertFalse(plan["upscaled_to_minimum"])
+            self.assertTrue(plan["upscaled_for_template"])
+            self.assertEqual(plan["detail_source"]["sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+            with Image.open(plan["file"]) as upload:
+                self.assertEqual(upload.size, (2640, 2400))
+                self.assertEqual(upload.getpixel((0, 0)), (0, 128, 128, 128))
+            contained = art.prepare(source, template, root / "contain", fit="contain")["upload_plan"]
+            self.assertEqual((contained["width"], contained["height"]), (2200, 2000))
+
     def test_shared_background_cleanup_does_not_remove_white_opened_by_a_face_crop(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.png"

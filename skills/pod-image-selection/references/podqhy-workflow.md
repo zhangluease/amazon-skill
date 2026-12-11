@@ -44,11 +44,17 @@ python3 scripts/podqhy_client.py material \
 
 ## 水印处理
 
-实际打开选定的大图文件，区分已写在下载像素里的水印、页面叠加的水印和图案本身的文字。文件没有水印时记录检查通过，直接进入尺寸处理。
+打开本轮已保存的大图，区分素材像素里的签名或标识、页面叠加和图案文字。用以下命令把原图按重叠区域分块，逐张打开无缩放查看。每个 `tile-*.png` 左侧为原像素，右侧为局部对比度增强，只用于检查。`watermark-inspection.json` 的 `source_box` 给出每块在原图中的坐标。优先检查半透明、与花纹颜色相近的署名，沿纹样重复方向查找其它实例，包括中部、四周和被裁断的边缘。需结合左右两侧确认疑似字样，保留图案本身的文字及原始来源和授权记录。
+
+```sh
+uv run --with 'pillow>=10,<12' --with 'opencv-python-headless>=4.10,<5' \
+  python scripts/pod_watermark.py --inspect --source /absolute/run/source.jpg \
+  --out /absolute/run/watermark-source-review
+```
 
 如果标识确实在下载文件的像素里，在原图尺寸下画完整二值掩码。白色覆盖所有确认的水印，包括浅色斜线、半透明轮廓和被切断的边缘标识。黑色保留其余像素，包括素材本身的文字和装饰。先处理水印，再缩放、裁切或处理透明底。孤立的小块水印可使用 `--method telea`，简单位置也可重复传入 `--rect x0,y0,x1,y1`（右、下边界不包含）。
 
-**满版重复纹样使用 `--method repeat`。** 在原图上找两组重复的同一细节，用像素差测量 `--period dx,dy`。矩形平铺通常分别测量横向和纵向偏移。有一个可靠方向时只传一个。偏移来自相同图案位置，例如两只重复小鹿的同一眼角。脚本核对掩码外清晰纹样是否真的对齐，再用同图内未遮挡的位置补回掩码内像素。仅当剩余水印明确位于纯色背景时，加 `--fill-flat`，让 Telea 补小块平坦区域。
+**满版重复纹样使用 `--method repeat`。** 在原图上找相同图案位置，用像素差测量 `--period dx,dy`。允许小数偏移，例如 `173.5,0`。有一个可靠方向时只传一个。脚本根据掩码外的清晰细节验证对齐，再从未被遮挡的位置补回像素。小数偏移会对干净的供体像素插值。仅当剩余水印明确位于纯色背景时，加 `--fill-flat`，让 Telea 补小块平坦区域。
 
 ```sh
 uv run --with 'pillow>=10,<12' --with 'opencv-python-headless>=4.10,<5' \
@@ -59,7 +65,7 @@ uv run --with 'pillow>=10,<12' --with 'opencv-python-headless>=4.10,<5' \
 
 上面的偏移为示例。脚本在保留尺寸和 alpha 的前提下输出实际掩码、对比图和 `watermark-manifest.json`。若找不到可靠补片，退出码为 `2`，清单标记 `unresolved_regions`，输出带剩余水印的 `source-review.png` 及标出待修位置的 `watermark-unresolved.png`。用这两份文件进入 [AI 局部补修](watermark-ai.md)，按原尺寸检查并补齐浅色线条等漏标。确定性修复已产生错位、接缝或损伤时，改用未处理原图和完整掩码。传入的掩码区域全部处理后输出 `source-clean.png`，状态仍为 `pending_visual_review`。
 
-上传前以 100% 像素查看整张图，逐区检查浅色残影、文字、图案边缘及补片形状。作为无缝纹样使用时，按实测重复单元拼成 2×2，检查横纵接缝。复核通过后才在任务来源记录中写 `watermark_review: passed`，再将实际源文件交给尺寸适配。继续上传的是本轮 `artwork-manifest.json` 指向的文件，已有站内素材按其内容摘要核对。保留原来源与授权状态。去水印检验使用下载文件的像素尺寸，复核后才补足成品像素。
+使用 `--inspect` 检查实际选用的修复结果，换一个输出目录，复核整张图及原掩码外的署名。发现漏标时回到未缩放原图补齐各实例的掩码，再复核。重复纹样还需按实测单元拼成 2×2，检查横纵接缝。全部分块通过后，在任务来源记录中写 `watermark_review: passed`、检查文件摘要及有无残留，再进入尺寸适配。仍有残留或疑似署名未确认时标明位置，先完成复核再上传。最终上传文件以本轮 `artwork-manifest.json` 及其摘要为准。
 
 ## 图片处理
 
@@ -71,8 +77,8 @@ uv run --with 'pillow>=10,<12' python scripts/pod_artwork.py \
 
 上例用于已修复水印的素材，无水印时使用检查通过的原文件。处理规则：
 
-- 共享上传图宽、高均至少 2000 px。任一边不足时按原比例放大到短边 2000 px，记录放大情况。两边达标时保留尺寸。随后按各面实际模板生成裁片参考图。`cover` 居中裁切，`contain` 保留完整图案并留边，两种方式都保留比例。单独交付一张清理好的素材时，可用 `pod_image_size.py --source 原图 --out 新文件`。放大或增强时输出 PNG，达标且无需增强时按原格式原样复制。
-- 缩放后统计透明或近白像素占比，默认超过 8% 判为“非满印候选”；近白容差为每通道距白色不超过 20。白色可能属于图案，像素判定不等于商业意义的满印；连续白底花纹也可能是满幅排版。根据看图结果可用 `--background preserve` 保留背景。
+- 共享上传图宽、高均至少 2000 px，按各设计面需要的最大等比缩放规划实际上传尺寸。`cover` 居中裁切，`contain` 保留完整图案并留边，两种方式都保留比例。逐面清单的 `source_scale_for_placement` 大于 1 表示此面需要放大原素材，优先查看实际裁片上的细线和重复单元。单独交付一张清理好的素材时，可用 `pod_image_size.py --source 原图 --out 新文件`。
+- 缩放后统计透明或近白像素占比，默认超过 8% 判为“非满印候选”；近白容差为每通道距白色不超过 20。白色可能属于图案，像素判定不等于商业意义的满印。连续白底花纹的白底属于设计时，使用 `--background preserve`。
 - 已有透明通道则保留。对于不透明、留白明显的白底原图，`auto` 只去除与原图边缘连通的近白区域，保留封闭图形内部的白色，然后按各面缩放裁切，避免先裁切使原本封闭的白色被误去除。`--background remove-white` 可明确选择此分支。复杂摄影/彩色背景不属于该白底算法的可靠范围，需要单独处理并看图复核，不能声称任何背景都已抠净。
 - 输出共享上传图 `upload-artwork-<摘要>.png/jpg`、逐面 `flat-<id>.png`、`artwork-manifest.json` 和对比图。上传优先使用 PNG。超过站点 30 MiB 上限时先尝试等尺寸压缩，完全不透明的素材可用等尺寸高质量 JPEG。仍超限时报告文件大小问题，保留当前像素尺寸和透明度。`upload_plan` 记录实际文件、字节数、像素及是否补足到最低标准。逐面 PNG 供核对裁切和放大情况。
 
@@ -82,12 +88,12 @@ PNG 的像素尺寸为设计面需求，不能用随意写入 DPI 元数据冒�
 
 尺寸和清晰度分别检查。不足时先用 Python 的 Lanczos 等比补足，已达标时保留计划尺寸。检查整图，并以 100% 像素查看影响使用的局部。关注主体轮廓、文字与标识、细线、纹理和颜色过渡。重复图案另外检查完整单元和 2×2 拼接的横纵接缝。按图案本身的风格判断，保留有意的柔焦和正常纹理。
 
-1. **上传前。** 检查 `artwork-manifest.json` 中 `upload_plan.file` 指向的实际文件。素材本身模糊时，从已清理的原尺寸素材生成候选，通过复核后重建共享上传图，并再次检查实际上传文件。提前处理一次，让所有设计面复用。
+1. **上传前。** 检查 `artwork-manifest.json` 中 `upload_plan.file` 指向的实际文件，并查看需要放大原像素的设计面参考图。素材模糊时，从已清理的原尺寸素材生成候选，通过复核后重建共享上传图。再次检查最终上传文件的细节和签名残影，通过后把同一张图用于所有设计面。
 2. **效果图交付前。** 逐张检查成品的实际产品区域。需要增强时，直接使用 `effects/` 中该视角已导出的原始渲染图，补边由布局脚本处理。
 
 关键细节发虚、粘连或难以辨认时，优先选用当前环境中能处理现有图片的专用增强或超分工具。使用本轮已有的本地文件，要求候选维持原比例、构图和图案，像素覆盖计划的内容尺寸。把基准图和归一到同一尺寸的候选并排查看。细节更清楚且主体、文字、颜色、纹样和接缝保持一致时才采用。工具不可用、改善不明显或出现重影、新增笔画、过锐、伪纹理时，保留基准图。在任务记录中写明受影响的素材或视角、所用工具及复核结果，交付时说明仍可见的模糊区域。
 
-采用素材候选时，把原始清理图和候选交给 `pod_image_size.py`。脚本核验比例和尺寸，把候选归一到原计划尺寸，保留基准图透明度，并记录处理方法和候选摘要。已达标的图可以增强，输出仍为计划尺寸。
+采用素材候选时，直接把原始清理图和候选交给 `pod_artwork.py`。脚本将候选归一到模板所需的上传尺寸，保留基准图透明度和原素材像素记录。只需单独交付素材时，可把同样的两个文件交给 `pod_image_size.py`。
 
 ```sh
 uv run --with 'pillow>=10,<12' python scripts/pod_image_size.py \
@@ -95,23 +101,23 @@ uv run --with 'pillow>=10,<12' python scripts/pod_image_size.py \
   --detail-source /absolute/run/ai-candidate.png --out /absolute/run/artwork-checked.png
 ```
 
-将复核通过的 `artwork-checked.png` 交给 `pod_artwork.py` 生成共享上传图。增强效果图时，从原始导出清单重新运行 `pod_effects_layout.py`，为已通过复核的视角加 `--detail-source 101=/absolute/run/view-101-ai.png`，多个视角可重复传入。基准版写入 `effects-review/`，沿用相同出图比例生成 `final-effects/`，交付其中的图集和清单。两种脚本都用 `resize_method: detail_enhancement` 标记同尺寸增强，用 `resize_method: ai_super_resolution` 标记采用候选后进行了放大的图片。
+生成共享上传图时，在本节开头的 `pod_artwork.py` 命令中追加 `--detail-source /absolute/run/ai-candidate.png`，将结果写入新的准备目录。增强效果图时，从原始导出清单重新运行 `pod_effects_layout.py`，为已通过复核的视角加 `--detail-source 101=/absolute/run/view-101-ai.png`，多个视角可重复传入。基准版写入 `effects-review/`，沿用相同出图比例生成 `final-effects/`，交付其中的图集和清单。
 
 ## 放入产品并查看效果
 
 `podqhy_client.py` 实现只读模板/素材 API；带登录态的上传、复制和保存默认复用可见页面，不导出认证数据。2026-11-25 已核对编辑页 DOM 及页面引用的 [编辑脚本](https://cdn-cache.8ding.com/js/edit.min.v2.js)：上传控件使用 `POST /edit/image`、文件字段 `imageFile`，保存先序列化各面元素、SVG 和效果图，再提交当前编辑页（脚本 AJAX 的 `url: ''`）。这些是页面实现证据，**不等于独立 API 上传/保存已实测成功**；不能据此猜 POST `/edit/design` 或另造“复制所有”的服务器接口。复制可通过现有页面控件自动完成，无需再次上传。今后若实测接入写入 API，需保留相同的单次上传、逐面核对和保存核验规则。
 
 1. 打开“上传”，**同一图案只上传一次** `artwork-manifest.json.upload_plan.file`。续跑时按带内容摘要的文件名及已记录的站内素材编号核对上传项。上传成功后记录实际编号或页面可辨认的素材条目，后续直接复用。浏览器工具无法选取本地文件时，可用系统文件选择器。
-2. 等待“上传成功”，将素材放到当前首面并选择“铺满”（`cover`）或“适应”（`contain`），确定方向及裁切。界面可能额外放大以留出血；P16900 实测 2000 × 2000 的需求对应编辑 SVG 中 2020 × 2020 的图片。不要把这个 1% 固定套到其他模板。
+2. 等待“上传成功”，将素材放到当前首面。满版选「铺满」并调整裁切，需要完整图案时选「适应」并核对留白。使用等比例操作，避开「拉伸」和沿单轴拖动。按界面实际出血判断裁切。
 3. 点击“复制至”，默认选择“位置居中”，再点“所有”。菜单对应 `#editFlatCopy1`、`input[name=copyType][value="0"]`、`[data-content-copy] a[data-value="0"]`。复制的是当前面的全部元素；先检查目标面，避免覆盖用户原设计或产生重复图层。已经全部复制时不重复点击。
-4. **不同尺寸的面也先复用同一素材**，逐面按模板执行铺满/适应，检查图案方向、裁切和覆盖范围。复制保留纹理大小，位置居中不保证所有尺寸都已铺满；不能复制完成就跳过核对。连续纹样需要纹理大小一致时按实际裁片检查出血范围后调整，不盲目缩放。只有特定面确实需要另一张图或独立构图时才上传额外文件，记录原因。
+4. **不同尺寸的面也复用同一素材。** 逐面用「铺满」或「适应」重新定位，检查裁切、覆盖及同一图案元素的宽高比。完整页面句柄可调用 `reviewArtworkPlacement(tab, { artwork })` 读取设计面 SVG，发现 `distorted` 时重新等比放置再检查。平铺、多图层或 `needs_visual_review` 的面以展开的实际设计面和本地等比裁片为准。检查放置时的印刷质量提示。若等比放置后仍有「图片太小」提示或关键细节发糊，按清晰度流程复核素材；当前文件仍不够清楚时，在交付里指出对应设计面，标为待确认的印刷质量。
 5. 打开大预览，按下节逐一导出实际效果列表中的所有视角，再进行末尾比例处理。所有面和所有最终图片检查通过后，执行 [命名并保存设计](#命名并保存设计)。
 6. 最终回复提供 `final-effects/` 全部独立图片、`effects.html`、实际设计名及保存状态供用户复核。素材对比和操作截图另以记录链接提供。无法一次内嵌全部图片时，提供完整图库及全部文件入口，不能只给几张代表图。保持设计页；不添加购物车、不提交订单。
 
 已有 Playwright Page 或 CUA Tab 时，可调用 `podqhy_design.mjs` 的复制帮助函数，无需重新启动浏览器：
 
 ```js
-const { copyArtworkToAll } = await import('/absolute/skill/scripts/podqhy_design.mjs');
+const { copyArtworkToAll, reviewArtworkPlacement } = await import('/absolute/skill/scripts/podqhy_design.mjs');
 const copied = await copyArtworkToAll(tab, {
   flatList: JSON.parse(await fs.readFile('/absolute/run/template/flatList.json', 'utf8')),
   sourceSurfaceId: artwork.upload_plan.source_surface_id
@@ -119,6 +125,8 @@ const copied = await copyArtworkToAll(tab, {
 ```
 
 `fs` 为 `node:fs/promises`，`artwork` 为本轮 `artwork-manifest.json`。调用前已在当前源面放好唯一上传图，并确认当前模板与本轮产品一致。函数核对设计面列表、源面非空及目标面为空，点击“所有”后检查各缩略 SVG 是否包含相同素材；返回 `copied_pending_surface_review` 后仍必须完成第 4 步的尺寸和视觉复核。目标已有内容、缩略图结构变化或复制未核验时停止并检查页面，不以重复复制或重复上传作为自动重试。
+
+调整位置后，在支持解析 SVG 的页面句柄调用 `await reviewArtworkPlacement(tab, { artwork })`。图层结构或页面工具无法核验时，打开实际设计面并对照等比裁片检查。
 
 ## 全部效果图导出
 

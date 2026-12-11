@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Bring a POD image up to the minimum size and apply reviewed detail enhancement."""
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -16,13 +17,13 @@ def ceil_div(value, divisor):
     return (value + divisor - 1) // divisor
 
 
-def ensure_minimum(image):
-    short_side = min(image.size)
-    if short_side >= MIN_SIDE:
+def ensure_minimum(image, *, placement_scale=1):
+    scale = max(placement_scale, Fraction(MIN_SIDE, min(image.size)))
+    if scale <= 1:
         return image
-    size = tuple(ceil_div(length * MIN_SIDE, short_side) for length in image.size)
+    size = tuple(ceil_div(length * scale.numerator, scale.denominator) for length in image.size)
     if size[0] * size[1] > MAX_PIXELS:
-        raise ValueError("按原比例补足 2000 px 会生成过大的图像")
+        raise ValueError("按原比例满足最低像素或设计面尺寸会生成过大的图像")
     if image.mode == "P":
         image = image.convert("RGBA" if "transparency" in image.info else "RGB")
     elif image.mode == "1":

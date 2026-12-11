@@ -19,6 +19,27 @@ if cv2 is not None:
 
 @unittest.skipIf(cv2 is None, "Run with Pillow and opencv-python-headless")
 class WatermarkTests(unittest.TestCase):
+    def test_inspection_covers_edges_and_exposes_faint_marks_without_editing_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.png"
+            image = Image.new("RGB", (650, 700), (130, 20, 35))
+            ImageDraw.Draw(image).line((620, 620, 648, 690), fill=(134, 24, 39), width=2)
+            image.save(source)
+            source_bytes = source.read_bytes()
+            audit = watermark.inspect(source, root / "inspect")
+            self.assertEqual(audit["status"], "pending_visual_review")
+            self.assertEqual(len(audit["tiles"]), 4)
+            self.assertEqual(audit["tiles"][0]["source_box"], (0, 0, 640, 640))
+            self.assertEqual(audit["tiles"][-1]["source_box"], (544, 544, 650, 700))
+            with Image.open(root / "inspect" / audit["tiles"][-1]["file"]) as pair:
+                self.assertEqual(pair.size, (212, 156))
+                self.assertEqual(pair.getpixel((76, 76)), (134, 24, 39))
+                self.assertGreater(pair.getpixel((182, 76))[0] - pair.getpixel((176, 70))[0], 4)
+            self.assertEqual(source.read_bytes(), source_bytes)
+            with self.assertRaisesRegex(ValueError, "empty output directory"):
+                watermark.inspect(source, root / "inspect")
+
     def test_explicit_region_repaired_without_changing_other_pixels_or_alpha(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -60,6 +81,29 @@ class WatermarkTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     watermark.repair(source, root / "out", boxes=[box])
             self.assertFalse((root / "out").exists())
+
+    def test_fractional_repeat_repairs_both_directions_and_preserves_unmasked_pixels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            y, x = np.indices((80, 129))
+            field = (125 + 55 * np.sin(12 * np.pi * x / 64.5 + y / 4)).astype(np.uint8)
+            original = np.stack((field, field // 2, 255 - field), axis=-1)
+            marked = original.copy()
+            selected = np.zeros(field.shape, dtype=bool)
+            selected[20:30, 18:32] = True
+            selected[48:58, 91:106] = True
+            marked[selected] = 235
+            source, mask = root / "source.png", root / "mask.png"
+            Image.fromarray(marked).save(source)
+            Image.fromarray(selected.astype(np.uint8) * 255).save(mask)
+            result = watermark.repair(source, root / "output", mask=mask, method="repeat",
+                                      periods=[watermark.period("64.5,0")])
+            self.assertEqual(result["status"], "pending_visual_review")
+            self.assertEqual({offset["dx"] for offset in result["repeat_offsets"]}, {-64.5, 64.5})
+            with Image.open(result["file"]) as output:
+                pixels = np.array(output)[..., :3]
+                np.testing.assert_array_equal(pixels[~selected], original[~selected])
+                self.assertLess(np.max(np.abs(pixels[selected].astype(int) - original[selected])), 5)
 
     def test_binary_mask_can_select_disconnected_watermark_regions(self):
         with tempfile.TemporaryDirectory() as directory:
